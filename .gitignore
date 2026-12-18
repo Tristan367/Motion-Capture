@@ -1,0 +1,7 @@
+.venv/
+inbox/
+takes/
+__pycache__/
+*.pyc
+.stfolder/
+.stversions/
