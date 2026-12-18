@@ -6,7 +6,8 @@ Oldest first. Done only when Tristan has tried it.
    - [x] research engines (Pose2Sim primary, SAM 3D Body second)
    - [x] ingest + clap sync tool (verified on synthetic clips)
    - [x] calibration boards (verified with Pose2Sim's detector)
-   - [ ] GPU pose estimation working, Pose2Sim demo run end to end
+   - [x] GPU pose estimation working, Pose2Sim demo run end to end (24 s, BVH out, ~2 cm error). Pose2Sim needs explicit backend='onnxruntime', device='CUDA' (auto wants torch) and run_pose_editor=false (it opens a GUI).
+   - [x] tools/blender_preview.py: BVH -> rendered frame strip
    - [ ] project template + `tools/process.py` take -> BVH
    - [ ] Blender import + retarget script, preview render
    - [ ] first real capture by Tristan
@@ -16,3 +17,7 @@ Oldest first. Done only when Tristan has tried it.
 3. **What to wear / background.** Answered in docs/CAPTURE_GUIDE.md: fitted mid-tone clothes, contrast with background, no colored-limb suit.
 4. **Quadrupeds / cats.** "if there was one that worked for quadrupeds too, I could film my cats." Research says possible, research-grade, non-commercial weights. Not started; waiting on Tristan to choose after the human pipeline works.
 5. **Fingers.** SAM 3D Body + MHR hands merged onto the Pose2Sim body. Not started.
+6. **USB webcam + phone plugged into the PC.** "I can use a nice desktop camera, a nice USB camera ... plugged directly into this computer ... the other one is my phone ... plug both directly into my computer and wouldn't even have to do the sync thing."
+   - Webcam: "USB Live cam", 1080p MJPG max 30 fps, manual exposure/focus/WB via v4l2-ctl; exposure_dynamic_framerate must be OFF.
+   - [ ] Tristan: `sudo pacman -S android-tools scrcpy syncthing`, USB debugging on the phone
+   - [ ] tools/record.py: one key starts webcam (ffmpeg v4l2) + phone (scrcpy camera) together, locks webcam settings, writes inbox/<cam>/, clap check via ingest.py
