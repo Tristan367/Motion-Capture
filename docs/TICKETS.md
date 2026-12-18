@@ -21,3 +21,7 @@ Oldest first. Done only when Tristan has tried it.
    - Webcam: "USB Live cam", 1080p MJPG max 30 fps, manual exposure/focus/WB via v4l2-ctl; exposure_dynamic_framerate must be OFF.
    - [ ] Tristan: `sudo pacman -S android-tools scrcpy syncthing`, USB debugging on the phone
    - [ ] tools/record.py: one key starts webcam (ffmpeg v4l2) + phone (scrcpy camera) together, locks webcam settings, writes inbox/<cam>/, clap check via ingest.py
+7. **Moves to capture.** "punching, kicking animations, sword slicing animations that I want to perfect ... climbing animation, a couple swimming animations, like swimming upwards ... walking ... running would be nice too." First test: a punch.
+   - Third camera (Tristan's second phone) recommended: punches and slices cross the body, which hides limbs from one of two cameras.
+   - Sword: body tracking (HALPE_26) has no hand points, so the wrist's roll and the blade angle are guessed; needs the hands engine (ticket 5) or a keyed sword in Blender.
+   - Walk: a few steps across the room is enough for a loop; treadmill optional, only really needed for running.

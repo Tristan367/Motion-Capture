@@ -29,8 +29,9 @@ What does matter is **silhouette and contrast**:
 
 ## Where the phones go
 
-- Both on tripods at **hip height**, 3-4 m from the center of the capture area, **landscape**, the whole body plus margin in frame at all times, feet included.
-- Angle between them: **60-90 degrees**. Pose2Sim's guidance for two cameras is one roughly frontal and one 45-90 degrees to the side. 90 degrees works; wider than 90 hurts.
+- **Heights and tilts can all differ.** Calibration measures where each camera is, so a phone propped on the floor looking up works as well as a tripod. What matters: the whole body plus margin in frame at all times (feet and raised hands included), and the camera **cannot move** for the whole session (wedge it so it cannot slide or tip).
+- About 3-4 m from the center of the capture area. Landscape or portrait, but keep each camera the same way all session (calibration is per orientation).
+- Two cameras: **60-90 degrees** apart (one roughly frontal, one to the side; wider than 90 hurts). Three cameras: spread them around the front half, for example front, front-left 60-90 degrees, front-right 60-90 degrees.
 - Mark the capture area on the floor with tape; stay inside it.
 - **A third phone is the biggest single upgrade.** With two, any limb hidden behind the body is seen by only one camera. Any old phone that can film 1080p helps.
 - **Never move or bump a phone after calibrating.** If one moves, recalibrate.
