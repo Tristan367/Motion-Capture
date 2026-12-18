@@ -13,7 +13,7 @@ Oldest first. Done only when Tristan has tried it.
    - [ ] first real capture by Tristan
 2. **Instant upload with Syncthing.** "lets us just instantly upload that video to my computer without having to manually send it."
    - [x] PC side: Syncthing 2.2.0 user service, receive-only folders mocap-s24 and mocap-phone2 (inbox/s24, inbox/phone2)
-   - [ ] phones: Syncthing-Fork app, share DCIM/Mocap send-only
+   - [x] phones: S24 FE (SM-S721U) -> mocap-s24, A42 (SM-A426U, Android 13) -> mocap-phone2, DCIM/Mocap send-only; test clips arrived 1080p30 with audio. Phone power saving mode stops Syncthing-Fork.
 3. **What to wear / background.** Answered in docs/CAPTURE_GUIDE.md: fitted mid-tone clothes, contrast with background, no colored-limb suit.
 4. **Quadrupeds / cats.** "if there was one that worked for quadrupeds too, I could film my cats." Research says possible, research-grade, non-commercial weights. Not started; waiting on Tristan to choose after the human pipeline works.
 5. **Fingers.** SAM 3D Body + MHR hands merged onto the Pose2Sim body. Not started.
