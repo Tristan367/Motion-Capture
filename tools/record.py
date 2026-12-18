@@ -94,7 +94,7 @@ def main() -> int:
     ap.add_argument("--phone", default=None, help="adb serial of the phone over Wi-Fi, e.g. <phone ip>:<port>")
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--fps", type=int, default=30, help="the webcam's maximum at 1080p is 30")
-    ap.add_argument("--exposure", type=int, default=40, help="webcam shutter in 100 us units: 40 = 1/250 s, 20 = 1/500 s")
+    ap.add_argument("--exposure", type=int, default=20, help="webcam shutter in 100 us units: 20 = 1/500 s (bright room), 40 = 1/250 s")
     ap.add_argument("--focus", type=int, default=None, help="webcam manual focus (1-1023); default keeps the current value")
     ap.add_argument("--inbox", type=Path, default=ROOT / "inbox")
     ap.add_argument("--seconds", type=float, default=None, help="stop by itself after this long (for tests)")

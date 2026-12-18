@@ -1,4 +1,10 @@
-# Capture guide: two phones, one performer
+# Capture guide: two cameras, one performer
+
+Current rig (Dec 2026): **USB webcam** on the PC (recorded by `tools/record.py`, 1080p, 30 fps max, shutter locked at 1/500 s)
+plus **Galaxy S24 FE** (Android 17) recording in Open Camera, uploaded by Syncthing. The rig runs at **30 fps** because of the webcam.
+
+Per take: press Enter in `tools/record.py`, start the phone recording, walk to the mark, ONE overhead clap, T-pose, act,
+stop the phone, press Enter. Starting the two by hand seconds apart is fine: the clap lines them up.
 
 Researched 2026-12-17 (Pose2Sim, FreeMoCap, Rokoko Vision, DeepMotion and MetaHuman capture docs).
 
@@ -36,7 +42,7 @@ Use **Open Camera** (free, F-Droid / Play). Blackmagic Camera only supports a sh
 | Setting | Value | Why |
 |---|---|---|
 | Resolution | 1920x1080 | same on both |
-| Frame rate | **60 fps** (30 only if the old phone can't) | below 60 loses fast motion |
+| Frame rate | **30 fps** to match the webcam (60 when all cameras can) | below 60 loses some fast motion |
 | Shutter | **1/250 to 1/500 s** | motion blur smears limbs |
 | ISO | manual, as low as the light allows (max ~800) | noise |
 | Focus | locked (manual or tap-lock) | focus hunting changes the lens |

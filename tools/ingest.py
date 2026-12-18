@@ -35,6 +35,8 @@ class Clip:
     start: datetime
     duration: float
     fps: float
+    # Other possible start times when the stamp's meaning is unknown (see read_clip).
+    alternatives: tuple[datetime, ...] = ()
 
 
 def probe(path: Path) -> dict:
@@ -49,18 +51,20 @@ def read_clip(camera: str, path: Path) -> Clip:
     info = probe(path)
     video = next(s for s in info["streams"] if s["codec_type"] == "video")
     stamp = info["format"].get("tags", {}).get("creation_time")
-    named = re.search(r"take_(\d{8}_\d{6})", path.name)
-    if named:  # tools/record.py names files by their shared UTC start time: exact, use it
-        stamp = datetime.strptime(named.group(1), "%Y%m%d_%H%M%S").isoformat()
-    # creation_time is when recording stopped on many Android phones and when it
-    # started on others; file mtime is a fallback. Pairing tolerance absorbs it.
-    if stamp:
-        start = datetime.fromisoformat(stamp.replace("Z", "+00:00")).replace(tzinfo=None)
-    else:
-        start = datetime.utcfromtimestamp(path.stat().st_mtime)
+    duration = float(info["format"]["duration"])
     num, den = video.get("avg_frame_rate", "0/1").split("/")
     fps = float(num) / float(den) if float(den) else 0.0
-    return Clip(camera, path, start, float(info["format"]["duration"]), fps)
+    named = re.search(r"take_(\d{8}_\d{6})", path.name)
+    if named:  # tools/record.py names files by their shared UTC start time: exact
+        return Clip(camera, path, datetime.strptime(named.group(1), "%Y%m%d_%H%M%S"), duration, fps)
+    # A phone's creation_time is when recording started on some apps and when it
+    # stopped on others (file mtime, the fallback, is always the stop). Keep both
+    # readings; pairing picks the one that matches another camera.
+    if stamp:
+        t = datetime.fromisoformat(stamp.replace("Z", "+00:00")).replace(tzinfo=None)
+        return Clip(camera, path, t, duration, fps, (t - timedelta(seconds=duration),))
+    end = datetime.utcfromtimestamp(path.stat().st_mtime)
+    return Clip(camera, path, end - timedelta(seconds=duration), duration, fps)
 
 
 def load_audio(path: Path, seconds: float) -> np.ndarray:
@@ -78,21 +82,24 @@ def load_audio(path: Path, seconds: float) -> np.ndarray:
     win = AUDIO_RATE // 200
     env = np.convolve(env, np.ones(win) / win, mode="same")
     onset = np.clip(np.diff(env, prepend=env[0]), 0, None)
-    # Keep only rises far above the room's noise floor (robust scale via MAD),
-    # so steady hiss and hum drop out and only clap-like hits remain.
-    med = np.median(onset)
-    mad = np.median(np.abs(onset - med)) + 1e-9
-    return np.clip((onset - med) / mad - 20.0, 0, None)
+    # Keep only clap-sized hits: rises within 4x of the loudest one in this clip
+    # (the clap should be the sharpest sound in the take). Hiss, hum, footsteps
+    # and talking fall below and drop out, leaving a sparse train of spikes.
+    return np.clip(onset - onset.max() / 4, 0, None)
 
 
 def audio_offset(ref: Clip, other: Clip, search: float) -> tuple[float, float]:
-    """Seconds to skip in `other` so it lines up with `ref`, and a confidence score."""
-    length = min(ref.duration, other.duration, 30.0)
-    a = load_audio(ref.path, length)
-    b = load_audio(other.path, length)
+    """Seconds to skip in `other` so it lines up with `ref`, and a confidence score.
+
+    The start stamps give a rough offset (cameras started by hand can be many
+    seconds apart); the clap is searched for within `search` seconds of it.
+    """
+    expected = (ref.start - other.start).total_seconds()
+    a = load_audio(ref.path, min(ref.duration, 30.0 + max(-expected, 0) + search))
+    b = load_audio(other.path, min(other.duration, 30.0 + max(expected, 0) + search))
     corr = correlate(b, a, mode="full")
     lags = np.arange(-len(a) + 1, len(b))
-    keep = np.abs(lags) <= int(search * AUDIO_RATE)
+    keep = np.abs(lags - expected * AUDIO_RATE) <= int(search * AUDIO_RATE)
     corr, lags = corr[keep], lags[keep]
     best = int(np.argmax(corr))
     # Confidence: best peak over the best rival more than 0.1 s away. A clear
@@ -103,11 +110,17 @@ def audio_offset(ref: Clip, other: Clip, search: float) -> tuple[float, float]:
 
 
 def group_takes(clips: list[Clip], tolerance: float) -> list[list[Clip]]:
-    clips = sorted(clips, key=lambda c: c.start)
+    # Exact stamps first, so ambiguous phone stamps are matched against them.
+    clips = sorted(clips, key=lambda c: (bool(c.alternatives), c.start))
     groups: list[list[Clip]] = []
     for clip in clips:
         for group in groups:
-            if abs((group[0].start - clip.start).total_seconds()) <= tolerance and clip.camera not in {c.camera for c in group}:
+            if clip.camera in {c.camera for c in group}:
+                continue
+            fits = [t for t in (clip.start, *clip.alternatives)
+                    if abs((group[0].start - t).total_seconds()) <= tolerance]
+            if fits:
+                clip.start = min(fits, key=lambda t: abs((group[0].start - t).total_seconds()))
                 group.append(clip)
                 break
         else:
@@ -129,7 +142,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--inbox", type=Path, default=ROOT / "inbox")
     ap.add_argument("--out", type=Path, default=ROOT / "takes")
-    ap.add_argument("--fps", type=int, default=60, help="constant frame rate to encode at")
+    ap.add_argument("--fps", type=int, default=None, help="constant frame rate to encode at (default: the slowest camera's rate in each take)")
     ap.add_argument("--tolerance", type=float, default=20.0, help="max seconds between phones' start stamps for one take")
     ap.add_argument("--search", type=float, default=8.0, help="audio offset search window in seconds")
     ap.add_argument("--dry-run", action="store_true")
@@ -156,19 +169,20 @@ def main() -> int:
         skips = {ref.camera: 0.0}
         for other in group[1:]:
             off, score = audio_offset(ref, other, args.search)
-            flag = "" if score > 1.25 else "  LOW CONFIDENCE: was there a clear clap?"
+            flag = "" if score > 1.5 else "  LOW CONFIDENCE: was there a clear clap?"
             print(f"  {other.camera} vs {ref.camera}: offset {off:+.3f}s score {score:.1f}{flag}")
             skips[other.camera] = off
         # Shift so nobody skips a negative amount, then cut all to the shared span.
         base = min(skips.values())
         skips = {k: v - base for k, v in skips.items()}
         length = min(c.duration - skips[c.camera] for c in group)
+        fps = args.fps or min(round(c.fps) for c in group)
         take = args.out / ref.start.strftime("%Y-%m-%d_%H%M%S")
-        print(f"TAKE {take.name}: {names} -> {length:.1f}s shared")
+        print(f"TAKE {take.name}: {names} -> {length:.1f}s shared at {fps} fps")
         if args.dry_run:
             continue
         for c in group:
-            encode(c, skips[c.camera], length, args.fps, take / "videos" / f"{c.camera}.mp4")
+            encode(c, skips[c.camera], length, fps, take / "videos" / f"{c.camera}.mp4")
             done.add(str(c.path))
         (take / "sync.json").write_text(json.dumps({c.camera: {"source": str(c.path), "skip_s": skips[c.camera],
                                                                  "source_fps": c.fps} for c in group}, indent=2))
