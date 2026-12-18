@@ -13,6 +13,7 @@ every frame is 1/fps apart.
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -48,6 +49,9 @@ def read_clip(camera: str, path: Path) -> Clip:
     info = probe(path)
     video = next(s for s in info["streams"] if s["codec_type"] == "video")
     stamp = info["format"].get("tags", {}).get("creation_time")
+    named = re.search(r"take_(\d{8}_\d{6})", path.name)
+    if named:  # tools/record.py names files by their shared UTC start time: exact, use it
+        stamp = datetime.strptime(named.group(1), "%Y%m%d_%H%M%S").isoformat()
     # creation_time is when recording stopped on many Android phones and when it
     # started on others; file mtime is a fallback. Pairing tolerance absorbs it.
     if stamp:
