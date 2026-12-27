@@ -13,8 +13,12 @@ Keys (in the window):
   1 2 3   turn that camera's picture a quarter turn
   q       quit
 
-Each recording starts with a sharp beep from the PC speakers, which every
-camera's mic hears: tools/ingest.py syncs the cameras on it (a clap works too).
+From another terminal, for when your hands are full:
+  pkill -USR1 -f tools/record.py    same as space
+  pkill -USR2 -f tools/record.py    same as k
+
+tools/ingest.py syncs the cameras by the sound they all hear: clap once after REC
+shows on all of them. (No beep from the PC: with headphones on, no camera hears it.)
 Every start and stop is written to inbox/log.jsonl.
 
 The green dots are ChArUco corners found in the LIVE PREVIEW, which is lower
@@ -29,10 +33,8 @@ import json
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -112,8 +114,8 @@ class Webcam:
             stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
             cmd += ["-map", "0:v", *(["-map", "1:a", "-c:a", "aac"] if self.mic else []), "-c:v", "copy",
                     "-metadata", f"creation_time={stamp}", str(dest)]
-        # Preview at full resolution (10 fps), so the board check sees what the recording sees.
-        cmd += ["-map", "0:v", "-vf", "fps=10", "-pix_fmt", "bgr24",
+        # Preview at full resolution and frame rate: the board check sees what the recording sees.
+        cmd += ["-map", "0:v", "-pix_fmt", "bgr24",
                 "-f", "rawvideo", "pipe:1"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
         self.recording = dest
@@ -244,20 +246,6 @@ class Phone:
         adb(self.addr, "shell", "svc", "power", "stayon", "false")
 
 
-def make_beep() -> Path:
-    """A 40 ms burst of loud noise with a sharp start: a clap every mic hears identically."""
-    rate = 48000
-    t = np.arange(int(rate * 0.04))
-    x = np.random.default_rng(0).uniform(-1, 1, t.size) * np.exp(-t / (rate * 0.008))
-    path = Path(tempfile.gettempdir()) / "mocap_beep.wav"
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes((x * 32000).astype("<i2").tobytes())
-    return path
-
-
 class BoardCheck:
     def __init__(self, square_mm: float):
         self.detector = cv2.aruco.CharucoDetector(build(square_mm))
@@ -327,6 +315,9 @@ def main() -> int:
 
     # A plain kill still runs the cleanup below (webcam settings, phone stay-awake).
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    remote = []  # keys pressed by signal
+    signal.signal(signal.SIGUSR1, lambda *_: remote.append(ord(" ")))
+    signal.signal(signal.SIGUSR2, lambda *_: remote.append(ord("k")))
     cams = []
     if args.webcam != "none":
         v4l2_lock(args.webcam, args.exposure, args.focus)
@@ -337,7 +328,6 @@ def main() -> int:
             cams.append(Phone(name, phones[name]))
         else:
             print(f"  {name}: not found. Is Wireless debugging on, and the phone on this Wi-Fi?")
-    beep = make_beep()
     rows = [[c for c in cams if isinstance(c, Webcam)], [c for c in cams if isinstance(c, Phone)]]
     rows = [[Viewer(c, args.square, VIEW_W // len(row)) for c in row] for row in rows if row]
     # A resizable window without OpenCV's toolbar: a fixed-size one is floated over the others by the tiling desktop.
@@ -352,7 +342,9 @@ def main() -> int:
                     else "space = take    k = calibration    1-3 = rotate    q = quit")
             cv2.putText(grid, hint, (10, ROW_H - 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
             cv2.imshow("Mocap studio", grid)
-            key = cv2.waitKey(30) & 0xFF
+            key = cv2.waitKey(15) & 0xFF
+            if remote:
+                key = remote.pop(0)
             if key == ord("q"):
                 break
             if ord("1") <= key < ord("1") + len(cams):
@@ -366,7 +358,6 @@ def main() -> int:
                     c.start_recording(dest) if isinstance(c, Webcam) else c.start_recording()
                 current = (kind, now, dest)
                 print(f"\nRECORDING {kind} {tag}")
-                threading.Timer(1.5, lambda: subprocess.run(["paplay", str(beep)])).start()
             elif key in (ord(" "), ord("k")) and current:
                 files = {c.name: c.stop_recording() for c in cams}
                 for name, f in files.items():

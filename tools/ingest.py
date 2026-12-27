@@ -5,7 +5,10 @@ inbox/<camera>/*.mp4   (filled by Syncthing, one folder per phone)
 
 Clips from different phones are paired by their recording start time (phone
 clocks are network-synced, so starts agree within a second or two), then the
-exact offset is found by cross-correlating the audio around the opening clap.
+exact offset is found from the room's sound, which every camera's mic hears
+(GCC-PHAT, the standard way to time one sound across microphones). Any sound
+does; a clap or some talking makes it certain. With three cameras each pair is
+timed separately and the three answers must add up, or the take is flagged.
 Each output video starts on the same instant and is re-encoded at a constant
 frame rate, because Android records variable frame rate and pose tools assume
 every frame is 1/fps apart.
@@ -21,11 +24,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
-from scipy.signal import correlate
 
 ROOT = Path(__file__).resolve().parent.parent
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".3gp"}
-AUDIO_RATE = 8000
+AUDIO_RATE = 16000
+BAND = (300, 3000)  # Hz: what every camera's mic hears well
+AGREE_S = 0.010     # three or more cameras' offsets must add up to within this
 
 
 @dataclass
@@ -67,46 +71,50 @@ def read_clip(camera: str, path: Path) -> Clip:
     return Clip(camera, path, end - timedelta(seconds=duration), duration, fps)
 
 
-def load_audio(path: Path, seconds: float) -> np.ndarray:
+def load_audio(path: Path) -> np.ndarray:
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", str(path), "-t", str(seconds), "-ac", "1",
-         "-ar", str(AUDIO_RATE), "-f", "f32le", "-"],
+        ["ffmpeg", "-v", "error", "-i", str(path), "-ac", "1", "-ar", str(AUDIO_RATE), "-f", "f32le", "-"],
         capture_output=True, check=True,
     ).stdout
     audio = np.frombuffer(raw, dtype=np.float32)
     if audio.size == 0:
-        raise RuntimeError(f"{path.name} has no audio track; record with sound on so the clap can sync it")
-    # Correlate the loudness envelope's rises, not the raw wave: two phone mics
-    # differ in phase and frequency response, but a clap is a sharp rise in both.
-    env = np.abs(audio)
-    win = AUDIO_RATE // 200
-    env = np.convolve(env, np.ones(win) / win, mode="same")
-    onset = np.clip(np.diff(env, prepend=env[0]), 0, None)
-    # Keep only clap-sized hits: rises within 4x of the loudest one in this clip
-    # (the clap should be the sharpest sound in the take). Hiss, hum, footsteps
-    # and talking fall below and drop out, leaving a sparse train of spikes.
-    return np.clip(onset - onset.max() / 4, 0, None)
+        raise RuntimeError(f"{path.name} has no audio track; record with sound on, it is what syncs the cameras")
+    return audio
 
 
-def audio_offset(ref: Clip, other: Clip, search: float) -> tuple[float, float]:
-    """Seconds to skip in `other` so it lines up with `ref`, and a confidence score.
-
-    The start stamps give a rough offset (cameras started by hand can be many
-    seconds apart); the clap is searched for within `search` seconds of it.
-    """
-    expected = (ref.start - other.start).total_seconds()
-    a = load_audio(ref.path, min(ref.duration, 30.0 + max(-expected, 0) + search))
-    b = load_audio(other.path, min(other.duration, 30.0 + max(expected, 0) + search))
-    corr = correlate(b, a, mode="full")
-    lags = np.arange(-len(a) + 1, len(b))
-    keep = np.abs(lags - expected * AUDIO_RATE) <= int(search * AUDIO_RATE)
-    corr, lags = corr[keep], lags[keep]
+def audio_offset(a: np.ndarray, b: np.ndarray, expected: float, search: float) -> tuple[float, float]:
+    """Seconds to skip in b so it lines up with a, and how far that answer beats the next best."""
+    n = 2 ** int(np.ceil(np.log2(len(a) + len(b))))
+    cross = np.fft.rfft(b, n) * np.conj(np.fft.rfft(a, n))
+    cross /= np.abs(cross) + 1e-12  # every frequency counts the same, so one loud hum cannot decide it
+    freq = np.fft.rfftfreq(n, 1 / AUDIO_RATE)
+    cross[(freq < BAND[0]) | (freq > BAND[1])] = 0
+    corr = np.convolve(np.abs(np.fft.irfft(cross, n)), np.ones(9) / 9, mode="same")
+    lags = np.arange(n)
+    lags[lags > n // 2] -= n
+    corr[np.abs(lags - expected * AUDIO_RATE) > search * AUDIO_RATE] = 0
     best = int(np.argmax(corr))
-    # Confidence: best peak over the best rival more than 0.1 s away. A clear
-    # clap gives one dominant alignment; music or steady noise gives several.
-    rivals = corr[np.abs(lags - lags[best]) > AUDIO_RATE // 10]
-    score = float(corr[best] / max(rivals.max(), 1e-9)) if rivals.size else float("inf")
-    return lags[best] / AUDIO_RATE, score
+    rivals = corr[np.abs(lags - lags[best]) > AUDIO_RATE // 20]
+    return lags[best] / AUDIO_RATE, float(corr[best] / max(rivals.max(), 1e-12))
+
+
+def sync(group: list[Clip], search: float) -> tuple[dict[str, float], bool]:
+    """Seconds to skip in each camera's clip, and whether the answer can be trusted."""
+    audio = {c.camera: load_audio(c.path) for c in group}
+    pairs, sure = {}, True
+    for i, a in enumerate(group):
+        for b in group[i + 1:]:
+            off, score = audio_offset(audio[a.camera], audio[b.camera], (a.start - b.start).total_seconds(), search)
+            pairs[a.camera, b.camera] = off
+            print(f"  {b.camera} vs {a.camera}: {off:+.4f} s, {score:.1f}x the next best")
+            sure &= len(group) > 2 or score > 1.5
+    ref = group[0].camera
+    skips = {ref: 0.0, **{c.camera: pairs[ref, c.camera] for c in group[1:]}}
+    worst = max(abs(skips[b] - skips[a] - off) for (a, b), off in pairs.items())
+    if len(group) > 2:
+        print(f"  the pairs agree to {worst * 1000:.1f} ms")
+        sure &= worst <= AGREE_S
+    return skips, bool(sure)
 
 
 def group_takes(clips: list[Clip], tolerance: float) -> list[list[Clip]]:
@@ -166,18 +174,17 @@ def main() -> int:
             print(f"SKIP {names}: no matching clip from another phone (yet)")
             continue
         ref = group[0]
-        skips = {ref.camera: 0.0}
-        for other in group[1:]:
-            off, score = audio_offset(ref, other, args.search)
-            flag = "" if score > 1.5 else "  LOW CONFIDENCE: was there a clear clap?"
-            print(f"  {other.camera} vs {ref.camera}: offset {off:+.3f}s score {score:.1f}{flag}")
-            skips[other.camera] = off
+        skips, sure = sync(group, args.search)
+        if not sure:
+            print("  NOT SYNCED WITH CERTAINTY: record again with a loud clap near the start")
         # Shift so nobody skips a negative amount, then cut all to the shared span.
         base = min(skips.values())
         skips = {k: v - base for k, v in skips.items()}
         length = min(c.duration - skips[c.camera] for c in group)
         fps = args.fps or min(round(c.fps) for c in group)
-        take = args.out / ref.start.strftime("%Y-%m-%d_%H%M%S")
+        # A calibration recording (k in the studio) is told apart by its webcam file name.
+        kind = "calib_" if any(c.path.name.startswith("calib_") for c in group) else ""
+        take = args.out / (kind + ref.start.strftime("%Y-%m-%d_%H%M%S"))
         print(f"TAKE {take.name}: {names} -> {length:.1f}s shared at {fps} fps")
         if args.dry_run:
             continue
@@ -185,7 +192,7 @@ def main() -> int:
             encode(c, skips[c.camera], length, fps, take / "videos" / f"{c.camera}.mp4")
             done.add(str(c.path))
         (take / "sync.json").write_text(json.dumps({c.camera: {"source": str(c.path), "skip_s": skips[c.camera],
-                                                                 "source_fps": c.fps} for c in group}, indent=2))
+                                                                 "source_fps": c.fps, "sync_sure": sure} for c in group}, indent=2))
         args.out.mkdir(parents=True, exist_ok=True)
         done_file.write_text(json.dumps(sorted(done), indent=2))
     return 0
