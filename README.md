@@ -9,6 +9,7 @@ How to film: [docs/CAPTURE_GUIDE.md](docs/CAPTURE_GUIDE.md). Why things are the 
 
 ```
 sudo pacman -S android-tools ffmpeg syncthing v4l-utils blender uv
+git clone https://github.com/Tristan367/Motion-Capture.git && cd Motion-Capture
 uv venv --python 3.12
 uv pip install -r requirements.txt
 ```
@@ -22,7 +23,8 @@ The pose models (a few hundred MB) download by themselves the first time a take 
    prints, then share `DCIM/Mocap` as send-only with the folder ID it prints (`mocap-<name>`). Power saving mode stops the uploads.
 3. **Developer options > Wireless debugging > Pair device with pairing code**, then on the PC `adb pair <ip>:<port> <code>`.
    Samsung's Auto Blocker switches wireless debugging off: turn Auto Blocker off.
-4. A different phone needs its line in the settings at the top of `tools/record.py`.
+4. On the PC, `cp phones.example.json phones.json` and put in each phone's serial number (`adb -s <ip>:<port> shell getprop ro.serialno`,
+   with the address shown on the Wireless debugging screen) and the same name as in step 2.
 
 ## Print the board, once
 

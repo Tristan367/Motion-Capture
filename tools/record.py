@@ -45,10 +45,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from make_board import build  # noqa: E402  the one board definition
 
-# adb serial number -> camera name (the inbox/<name> folder Syncthing fills)
-PHONES = {"SERIAL_1": "s24", "SERIAL_2": "phone2"}
-# Which of the phone's cameras faces the room as it is placed: 0 = back (main), 1 = front (selfie).
-FACING = {"s24": 1, "phone2": 1}  # Tristan: both phones film with the selfie camera
+# This PC's phones: adb serial number -> camera name (the inbox/<name> folder Syncthing fills), and which of the
+# phone's cameras films: "selfie" or "back". Kept out of git; phones.example.json shows the form.
+PHONES_FILE = ROOT / "phones.json"
+SETTINGS = json.loads(PHONES_FILE.read_text()) if PHONES_FILE.exists() else {}
+PHONES = {serial: phone["name"] for serial, phone in SETTINGS.items()}
+FACING = {phone["name"]: 0 if phone["camera"] == "back" else 1 for phone in SETTINGS.values()}  # 0 = back, 1 = selfie
 OPEN_CAMERA = "net.sourceforge.opencamera/net.sourceforge.opencamera.MainActivity"
 PHONE_DIR = "/sdcard/DCIM/Mocap"
 # The window: webcam across the top, the upright phones side by side under it.
@@ -354,6 +356,8 @@ def main() -> int:
     if args.webcam != "none":
         v4l2_lock(args.webcam, args.exposure, args.focus)
         cams.append(Webcam(args.webcam, args.size, args.fps))
+    if not PHONES:
+        print("  no phones set up: copy phones.example.json to phones.json and fill it in (see README.md)")
     phones = find_phones()
     for name in PHONES.values():
         if name in phones:
