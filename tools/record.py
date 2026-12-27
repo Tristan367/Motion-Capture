@@ -26,6 +26,7 @@ finds and connects them by itself (adb mdns), whatever port they are on today.
 """
 
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,6 @@ import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
-import av
 import cv2
 import numpy as np
 
@@ -46,7 +46,7 @@ from make_board import build  # noqa: E402  the one board definition
 # adb serial number -> camera name (the inbox/<name> folder Syncthing fills)
 PHONES = {"SERIAL_1": "s24", "SERIAL_2": "phone2"}
 # Which of the phone's cameras faces the room as it is placed: 0 = back (main), 1 = front (selfie).
-FACING = {"s24": 0, "phone2": 1}
+FACING = {"s24": 1, "phone2": 1}  # Tristan: both phones film with the selfie camera
 OPEN_CAMERA = "net.sourceforge.opencamera/net.sourceforge.opencamera.MainActivity"
 PHONE_DIR = "/sdcard/DCIM/Mocap"
 TILE_W, TILE_H = 640, 360
@@ -177,7 +177,7 @@ class Phone:
         adb(addr, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
         # The video-camera intent opens Open Camera straight into video mode.
         # (and on the camera named in FACING: without it, a relaunch can switch cameras).
-        front = FACING.get(name, 0) == 1
+        self.front = front = FACING[name] == 1
         adb(addr, "shell", "am", "start", "-a", "android.media.action.VIDEO_CAMERA", "-n", OPEN_CAMERA,
             "--ei", "android.intent.extras.CAMERA_FACING", str(int(front)),
             "--ez", "android.intent.extras.USE_FRONT_CAMERA", str(front).lower())
@@ -187,21 +187,30 @@ class Phone:
         threading.Thread(target=self._stream, daemon=True).start()
 
     def _stream(self) -> None:
+        # Decoded by an ffmpeg process, not PyAV: importing PyAV next to OpenCV makes imshow hang forever.
+        w, h = (int(v) for v in self.stream_size.split("x"))
         while self.alive:  # screenrecord stops itself after 3 minutes: restart it
-            proc = subprocess.Popen(["adb", "-s", self.addr, "exec-out", "screenrecord", "--output-format=h264",
+            grab = subprocess.Popen(["adb", "-s", self.addr, "exec-out", "screenrecord", "--output-format=h264",
                                      f"--size={self.stream_size}", "--bit-rate=8000000", "-"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            try:
-                with av.open(proc.stdout, format="h264") as container:
-                    for frame in container.decode(video=0):
-                        self.frame = frame.to_ndarray(format="bgr24")
-                        self.status = "REC" if self.recording else "live"
-                        if not self.alive:
-                            break
-            except Exception as e:  # noqa: BLE001  a dropped stream is shown, then retried
-                self.status = f"stream lost: {e}"
-            proc.kill()
-            time.sleep(1)
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            decode = subprocess.Popen(["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+                                       "-use_wallclock_as_timestamps", "1", "-f", "h264", "-i", "pipe:0",
+                                       "-vf", f"fps=10,scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"],
+                                      stdin=grab.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            grab.stdout.close()
+            while self.alive:
+                buf = decode.stdout.read(w * h * 3)
+                if len(buf) < w * h * 3:
+                    break
+                img = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+                # A selfie preview is mirrored on the phone's screen, and a mirrored board cannot be read.
+                self.frame = img[:, ::-1].copy() if self.front else img
+                self.status = "REC" if self.recording else "live"
+            grab.kill()
+            decode.kill()
+            if self.alive:
+                self.status = "reconnecting"
+                time.sleep(0.5)
 
     def newest_file(self) -> str:
         return adb(self.addr, "shell", f"ls -t {PHONE_DIR} 2>/dev/null | head -1")
@@ -290,6 +299,8 @@ def main() -> int:
     ap.add_argument("--inbox", type=Path, default=ROOT / "inbox")
     args = ap.parse_args()
 
+    # A plain kill still runs the cleanup below (webcam settings, phone stay-awake).
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     cams = []
     if args.webcam != "none":
         v4l2_lock(args.webcam, args.exposure, args.focus)
