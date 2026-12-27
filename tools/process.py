@@ -15,6 +15,7 @@ bones keep their length. This file sets it up and checks the result.
 """
 
 import argparse
+import itertools
 import json
 import os
 import shutil
@@ -62,7 +63,88 @@ def set_up(take: Path, calib: dict, work: Path) -> list[str]:
     return names
 
 
-def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str) -> None:
+def performer(work: Path, cam: int) -> np.ndarray:
+    """(frames, 26, 3) x, y, confidence: the biggest person in each frame of this camera."""
+    out = []
+    for f in sorted((work / "pose").glob(f"cam{cam:02}*json/*.json")):
+        people = [np.array(p["pose_keypoints_2d"], float).reshape(-1, 3) for p in json.loads(f.read_text())["people"]]
+        out.append(max(people, key=lambda k: np.ptp(k[k[:, 2] > 0.3, 1]) if (k[:, 2] > 0.3).sum() > 3 else 0)
+                   if people else np.zeros((26, 3)))
+    return np.array(out)
+
+
+def time_cameras(work: Path, calib: dict, names: list[str], fps: float) -> dict:
+    """How late each camera's picture is, in frames, from the moving body itself.
+
+    Sound syncs a take to a few hundredths of a second at best, and each phone has its own lag
+    between sound and picture. But the cameras' positions are known, so at the right time shift
+    a wrist seen by one camera must lie on the line that another camera's wrist draws in it."""
+    seen, pose = {}, {}
+    for i, n in enumerate(names, 1):
+        k, c = performer(work, i), calib[n]
+        xy = cv2.undistortPoints(k[..., :2].reshape(-1, 1, 2), np.array(c["matrix"]), np.array(c["distortions"]))
+        seen[n] = xy.reshape(len(k), -1, 2)[:, 5:17], k[:, 5:17, 2] > 0.6
+        pose[n] = cv2.Rodrigues(np.array(c["rotation"]))[0], np.array(c["translation"]), c["matrix"][0][0]
+    shifts, pairs = np.arange(-6, 6.01, 0.1), {}
+    for a, b in itertools.combinations(names, 2):
+        (pa, oka), (pb, okb), (Ra, ta, _), (Rb, tb, f) = seen[a], seen[b], pose[a], pose[b]
+        R = Rb @ Ra.T
+        t = tb - R @ ta
+        E = np.array([[0, -t[2], t[1]], [t[2], 0, -t[0]], [-t[1], t[0], 0]]) @ R
+        k = np.arange(8, min(len(pa), len(pb)) - 8)
+        line = np.concatenate([pa[k], np.ones((len(k), 12, 1))], -1) @ E.T
+        line = line / np.linalg.norm(line[..., :2], axis=-1, keepdims=True)
+        # Only fast joints tell time, and only movement across the line shows.
+        fast = np.abs(np.einsum("fji,fji->fj", pb[k + 1] - pb[k - 1], line[..., :2])) * f > 8
+        good = oka[k] & fast & np.all([okb[k + d] for d in range(-7, 8)], axis=0)
+        if good.sum() < 40:
+            continue
+        cost = []
+        for s in shifts:
+            j = int(np.floor(s))
+            q = (1 - (s - j)) * pb[k + j] + (s - j) * pb[k + j + 1]
+            cost.append(np.median(np.abs((line[..., :2] * q).sum(-1) + line[..., 2])[good]) * f)
+        m = int(np.argmin(cost))
+        pairs[a, b] = float(shifts[m]), float(cost[m]), float(np.interp(0, shifts, cost)), int(good.sum())
+    for (a, b), (s, best, now, count) in pairs.items():
+        print(f"  {b} is {s * 1000 / fps:+.0f} ms against {a}: joints miss by {best:.1f} px there, {now:.1f} px as synced ({count} fast joints)")
+    result = {n: 0.0 for n in names}
+    linked = {names[-1]} | {n for p in pairs for n in p}
+    if len(linked) < len(names) or any(abs(v[0]) > 5.5 for v in pairs.values()):
+        print("  too little fast movement to time the cameras: keeping the sound sync")
+        return {"frames_late": result, "from": "sound"}
+    A = [[(n == b) - (n == a) for n in names] for a, b in pairs] + [[n == names[-1] for n in names]]
+    y = [v[0] for v in pairs.values()] + [0]
+    late = np.linalg.lstsq(np.array(A, float), np.array(y), rcond=None)[0]
+    left = float(np.abs(np.array(A, float) @ late - y).max())
+    print(f"  the pairs agree to {left * 1000 / fps:.0f} ms")
+    if left > 0.5:
+        return {"frames_late": result, "from": "sound", "pairs_disagree_ms": round(left * 1000 / fps)}
+    return {"frames_late": {n: round(float(v), 2) for n, v in zip(names, late)}, "from": "movement",
+            "pairs_agree_ms": round(left * 1000 / fps, 1)}
+
+
+def shift_poses(work: Path, cam: int, late: float) -> None:
+    """Rewrite this camera's joints as they were 'late' frames on, between frames where needed."""
+    files = sorted((work / "pose").glob(f"cam{cam:02}*json/*.json"))
+    frames = [json.loads(f.read_text()) for f in files]
+    j, w = int(np.floor(late)), late - np.floor(late)
+    read = lambda p: np.array(p["pose_keypoints_2d"], float).reshape(-1, 3)
+    for k, f in enumerate(files):
+        now, after = (frames[min(max(k + j + d, 0), len(files) - 1)] for d in (0, 1))
+        people = []
+        for p in now["people"]:
+            a, new = read(p), dict(p)
+            others = [read(q) for q in after["people"]]
+            if others and a.any():
+                b = min(others, key=lambda q: np.median(np.linalg.norm(q[:, :2] - a[:, :2], axis=1)))
+                a = np.column_stack([(1 - w) * a[:, :2] + w * b[:, :2], np.minimum(a[:, 2], b[:, 2])])
+            new["pose_keypoints_2d"] = a.ravel().tolist()
+            people.append(new)
+        f.write_text(json.dumps({**now, "people": people}))
+
+
+def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str, calib: dict, names: list[str], fps: float) -> dict:
     import onnxruntime
     onnxruntime.preload_dlls()
     from Pose2Sim import Pose2Sim
@@ -79,9 +161,15 @@ def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str) -> 
     here = Path.cwd()
     os.chdir(work)
     try:
-        Pose2Sim.runAll(config, do_calibration=False, do_synchronization=False)
+        Pose2Sim.poseEstimation(config)
+        timing = time_cameras(work, calib, names, fps)
+        for i, n in enumerate(names, 1):
+            if timing["frames_late"][n]:
+                shift_poses(work, i, timing["frames_late"][n])
+        Pose2Sim.runAll(config, do_calibration=False, do_synchronization=False, do_poseEstimation=False)
     finally:
         os.chdir(here)
+    return timing
 
 
 def read_trc(path: Path) -> tuple[dict[str, np.ndarray], int]:
@@ -94,7 +182,7 @@ def read_trc(path: Path) -> tuple[dict[str, np.ndarray], int]:
     return {n: pts[:, i] for i, n in enumerate(names)}, int(data[0, 0])
 
 
-def overlay(take: Path, work: Path, calib: dict, names: list[str], trc: Path) -> dict:
+def overlay(take: Path, work: Path, calib: dict, names: list[str], trc: Path, late: dict) -> dict:
     """Draw the 3D skeleton over the videos and measure how far it sits from each camera's own 2D joints."""
     marks, first = read_trc(trc)
     keys = list(marks)
@@ -116,10 +204,11 @@ def overlay(take: Path, work: Path, calib: dict, names: list[str], trc: Path) ->
     while True:
         tiles = []
         for n, cap, px, w in zip(names, caps, projected, widths):
+            # (each camera shows its own frame for this moment)
             ok, img = cap.read()
             if not ok:
                 break
-            k = frame - first
+            k = frame - first - round(late[n])
             if 0 <= k < len(pts):
                 size = max(2, img.shape[0] // 300)
                 for a, b in LIMBS:
@@ -180,14 +269,16 @@ def main() -> int:
     work = take / "pose2sim"
     names = set_up(take, calib, work)
     print(f"cameras {names}, calibration {source}")
-    run_pose2sim(work, args.height, args.cutoff, args.mode)
+    fps = cv2.VideoCapture(str(take / "videos" / f"{names[0]}.mp4")).get(cv2.CAP_PROP_FPS)
+    timing = run_pose2sim(work, args.height, args.cutoff, args.mode, calib, names, fps)
     filtered = sorted(p for p in (work / "pose-3d").glob("*filt*.trc") if "LSTM" not in p.name)
     bvhs = sorted((work / "kinematics").glob("*.bvh"))
     if not filtered or not bvhs:
         raise SystemExit(f"FAILED: Pose2Sim made no {'3D points' if not filtered else 'BVH'}; see {work / 'logs.txt'}")
     bvh = take / f"{take.name}.bvh"
     shutil.copy(bvhs[0], bvh)
-    result = {"calibration": str(source), "skeleton_vs_each_camera": overlay(take, work, calib, names, filtered[0])}
+    result = {"calibration": str(source), "timing": timing,
+              "skeleton_vs_each_camera": overlay(take, work, calib, names, filtered[0], timing["frames_late"])}
     subprocess.run(["blender", "-b", "--factory-startup", "--python", str(ROOT / "tools" / "blender_preview.py"), "--",
                     str(bvh), str(take / "preview.png")], capture_output=True, check=True)
     (take / "result.json").write_text(json.dumps(result, indent=2))

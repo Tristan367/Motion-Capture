@@ -149,9 +149,10 @@ def encode(clip: Clip, skip: float, length: float, fps: int, dest: Path, encoder
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-ss", f"{skip:.4f}", "-i", str(clip.path), "-t", f"{length:.4f}",
          "-vf", f"fps={fps}", "-fps_mode", "cfr", *encoder,
-         "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest)],
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-f", "mp4", str(dest) + ".part"],
         check=True,
     )
+    Path(str(dest) + ".part").rename(dest)  # so a half-written video is never mistaken for a finished one
 
 
 def main() -> int:
