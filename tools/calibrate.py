@@ -27,6 +27,7 @@ import contextlib
 import io
 import itertools
 import json
+import pickle
 import sys
 import threading
 import time
@@ -135,7 +136,7 @@ def board_errors(built: dict[int, tuple], board) -> dict:
 
 
 def find_floor(built: dict[int, tuple], board, up: np.ndarray, paper: tuple[float, float]):
-    """The plane under the board's lowest edges: (unit normal, a point on it, stats) or None."""
+    """The plane the board rested on, lying flat or standing on an edge: (unit normal, a point on it, stats) or None."""
     model = board.objPoints.reshape(-1, 3).astype(float)
     square = board.get_square_length()
     w, h = square * (CORNERS[1] + 1), square * (CORNERS[0] + 1)
@@ -148,7 +149,8 @@ def find_floor(built: dict[int, tuple], board, up: np.ndarray, paper: tuple[floa
         R, t = rigid(model[ids], p)
         q = outline @ R.T + t
         everything.append(q)
-        low.append(q[np.argsort(q @ up)[:2]])
+        flat = abs(np.cross(q[1] - q[0], q[3] - q[0]) @ up) > np.cos(np.radians(30)) * np.linalg.norm(np.cross(q[1] - q[0], q[3] - q[0]))
+        low.append(q if flat else q[np.argsort(q @ up)[:2]])
     everything, low = np.concatenate(everything), np.concatenate(low)
     rng, best = np.random.default_rng(0), None
     for _ in range(20000):
@@ -194,8 +196,16 @@ def main() -> int:
     make = lambda: CharucoBoard(CORNERS[1] + 1, CORNERS[0] + 1, args.square, args.square * 0.75, 5, 50)
     board = make()
     cv2.setNumThreads(1)  # one frame per core is far faster than every core on one frame
-    with ThreadPoolExecutor() as pool:
-        found = {n: detect(videos[n], make, pool) for n in names}
+    # Reading the board is most of the work; keep it, so solving again is quick.
+    cache = args.take / "board_seen.pkl"
+    stamp = {n: (videos[n].stat().st_size, videos[n].stat().st_mtime, SAMPLE_HZ) for n in names}
+    saved = pickle.loads(cache.read_bytes()) if cache.exists() else {}
+    if saved.get("stamp") == stamp:
+        found = saved["found"]
+    else:
+        with ThreadPoolExecutor() as pool:
+            found = {n: detect(videos[n], make, pool) for n in names}
+        cache.write_bytes(pickle.dumps({"stamp": stamp, "found": found}))
     rows = {n: found[n][0] for n in names}
     print(f"  looked for the board in {time.time() - clock:.0f} s", flush=True)
     for n in names:

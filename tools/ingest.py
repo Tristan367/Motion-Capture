@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -136,11 +137,18 @@ def group_takes(clips: list[Clip], tolerance: float) -> list[list[Clip]]:
     return groups
 
 
-def encode(clip: Clip, skip: float, length: float, fps: int, dest: Path) -> None:
+def video_encoder() -> list[str]:
+    """The NVIDIA encoder when it works here, else the CPU."""
+    fast = ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+    ok = subprocess.run(["ffmpeg", "-v", "quiet", "-f", "lavfi", "-i", "color=s=640x360:d=0.1", *fast, "-f", "null", "-"]).returncode == 0
+    return fast if ok else ["-c:v", "libx264", "-preset", "fast", "-crf", "16"]
+
+
+def encode(clip: Clip, skip: float, length: float, fps: int, dest: Path, encoder: list[str]) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["ffmpeg", "-v", "error", "-y", "-ss", f"{skip:.4f}", "-i", str(clip.path), "-t", f"{length:.4f}",
-         "-vf", f"fps={fps}", "-fps_mode", "cfr", "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+         "-vf", f"fps={fps}", "-fps_mode", "cfr", *encoder,
          "-pix_fmt", "yuv420p", "-c:a", "aac", str(dest)],
         check=True,
     )
@@ -153,6 +161,7 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=None, help="constant frame rate to encode at (default: the slowest camera's rate in each take)")
     ap.add_argument("--tolerance", type=float, default=20.0, help="max seconds between phones' start stamps for one take")
     ap.add_argument("--search", type=float, default=8.0, help="audio offset search window in seconds")
+    ap.add_argument("--latest", action="store_true", help="only the newest take; leave older clips alone")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -168,7 +177,9 @@ def main() -> int:
         print("nothing new in", args.inbox)
         return 0
 
-    for group in group_takes(clips, args.tolerance):
+    encoder = video_encoder()
+    takes = sorted(group_takes(clips, args.tolerance), key=lambda g: g[0].start)
+    for group in [g for g in takes if len(g) > 1][-1:] if args.latest else takes:
         names = ", ".join(f"{c.camera}/{c.path.name}" for c in group)
         if len(group) < 2:
             print(f"SKIP {names}: no matching clip from another phone (yet)")
@@ -188,9 +199,9 @@ def main() -> int:
         print(f"TAKE {take.name}: {names} -> {length:.1f}s shared at {fps} fps")
         if args.dry_run:
             continue
-        for c in group:
-            encode(c, skips[c.camera], length, fps, take / "videos" / f"{c.camera}.mp4")
-            done.add(str(c.path))
+        with ThreadPoolExecutor() as pool:
+            list(pool.map(lambda c: encode(c, skips[c.camera], length, fps, take / "videos" / f"{c.camera}.mp4", encoder), group))
+        done.update(str(c.path) for c in group)
         (take / "sync.json").write_text(json.dumps({c.camera: {"source": str(c.path), "skip_s": skips[c.camera],
                                                                  "source_fps": c.fps, "sync_sure": sure} for c in group}, indent=2))
         args.out.mkdir(parents=True, exist_ok=True)
