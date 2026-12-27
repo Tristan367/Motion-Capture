@@ -50,7 +50,9 @@ def set_up(take: Path, calib: dict, work: Path) -> list[str]:
     missing = [n for n in names if n not in calib]
     if missing or len(names) < 2:
         raise SystemExit(f"FAILED: videos {names}, but the calibration has {[k for k in calib if k != 'metadata']}")
-    shutil.rmtree(work, ignore_errors=True)
+    for old in work.glob("*"):
+        if old.name != "pose_raw":
+            shutil.rmtree(old) if old.is_dir() else old.unlink()
     (work / "videos").mkdir(parents=True)
     (work / "calibration").mkdir()
     text = ""
@@ -124,6 +126,16 @@ def time_cameras(work: Path, calib: dict, names: list[str], fps: float) -> dict:
             "pairs_agree_ms": round(left * 1000 / fps, 1)}
 
 
+def drop_empty(work: Path) -> None:
+    """Pose2Sim keeps an empty entry for everyone who left the picture, leaves those out when it counts
+    the people, but not when it then picks one by number: it would pick the empty one."""
+    for f in (work / "pose").glob("*json/*.json"):
+        frame = json.loads(f.read_text())
+        people = [p for p in frame["people"] if np.isfinite(p["pose_keypoints_2d"]).all()]
+        if len(people) < len(frame["people"]):
+            f.write_text(json.dumps({**frame, "people": people}))
+
+
 def shift_poses(work: Path, cam: int, late: float) -> None:
     """Rewrite this camera's joints as they were 'late' frames on, between frames where needed."""
     files = sorted((work / "pose").glob(f"cam{cam:02}*json/*.json"))
@@ -133,10 +145,10 @@ def shift_poses(work: Path, cam: int, late: float) -> None:
     for k, f in enumerate(files):
         now, after = (frames[min(max(k + j + d, 0), len(files) - 1)] for d in (0, 1))
         people = []
+        others = [read(q) for q in after["people"]]
         for p in now["people"]:
             a, new = read(p), dict(p)
-            others = [read(q) for q in after["people"]]
-            if others and a.any():
+            if others:
                 b = min(others, key=lambda q: np.median(np.linalg.norm(q[:, :2] - a[:, :2], axis=1)))
                 a = np.column_stack([(1 - w) * a[:, :2] + w * b[:, :2], np.minimum(a[:, 2], b[:, 2])])
             new["pose_keypoints_2d"] = a.ravel().tolist()
@@ -144,7 +156,8 @@ def shift_poses(work: Path, cam: int, late: float) -> None:
         f.write_text(json.dumps({**now, "people": people}))
 
 
-def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str, calib: dict, names: list[str], fps: float) -> dict:
+def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str, calib: dict, names: list[str], fps: float,
+                 span: list[float] | None) -> dict:
     import onnxruntime
     onnxruntime.preload_dlls()
     from Pose2Sim import Pose2Sim
@@ -161,7 +174,19 @@ def run_pose2sim(work: Path, height: float | None, cutoff: float, mode: str, cal
     here = Path.cwd()
     os.chdir(work)
     try:
-        Pose2Sim.poseEstimation(config)
+        # Finding the joints is the slow part and does not depend on the settings below: keep it between runs.
+        raw, key = work / "pose_raw", json.dumps([mode, [(v.resolve().name, v.stat().st_mtime) for v in sorted(work.glob("videos/*"))]])
+        if not (raw / "made_from.json").exists() or (raw / "made_from.json").read_text() != key:
+            shutil.rmtree(raw, ignore_errors=True)
+            Pose2Sim.poseEstimation(config)
+            shutil.copytree(work / "pose", raw)
+            (raw / "made_from.json").write_text(key)
+        else:
+            print("  joints already found in an earlier run")
+            shutil.copytree(raw, work / "pose", ignore=shutil.ignore_patterns("made_from.json"))
+        if span:
+            config["project"]["frame_range"] = [round(span[0] * fps), round(span[1] * fps)]
+        drop_empty(work)
         timing = time_cameras(work, calib, names, fps)
         for i, n in enumerate(names, 1):
             if timing["frames_late"][n]:
@@ -260,6 +285,7 @@ def main() -> int:
     ap.add_argument("--height", type=float, help="performer's height in meters (default: measured from the take)")
     ap.add_argument("--cutoff", type=float, default=10, help="smoothing in Hz: lower is smoother, higher keeps fast moves")
     ap.add_argument("--mode", default="performance", choices=("lightweight", "balanced", "performance"))
+    ap.add_argument("--span", type=float, nargs=2, metavar=("FROM", "TO"), help="only this part of the take, in seconds")
     args = ap.parse_args()
     take, clock = args.take.resolve(), time.time()
     source = args.calib or newest_calibration()
@@ -270,7 +296,7 @@ def main() -> int:
     names = set_up(take, calib, work)
     print(f"cameras {names}, calibration {source}")
     fps = cv2.VideoCapture(str(take / "videos" / f"{names[0]}.mp4")).get(cv2.CAP_PROP_FPS)
-    timing = run_pose2sim(work, args.height, args.cutoff, args.mode, calib, names, fps)
+    timing = run_pose2sim(work, args.height, args.cutoff, args.mode, calib, names, fps, args.span)
     filtered = sorted(p for p in (work / "pose-3d").glob("*filt*.trc") if "LSTM" not in p.name)
     bvhs = sorted((work / "kinematics").glob("*.bvh"))
     if not filtered or not bvhs:
