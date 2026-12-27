@@ -53,6 +53,7 @@ OPEN_CAMERA = "net.sourceforge.opencamera/net.sourceforge.opencamera.MainActivit
 PHONE_DIR = "/sdcard/DCIM/Mocap"
 # The window: webcam across the top, the upright phones side by side under it.
 VIEW_W, ROW_H = 960, 540
+STREAM_S = 130  # hand over to a fresh phone stream after this long
 
 
 def v4l2_lock(device: str, exposure_100us: int, focus: int | None) -> None:
@@ -173,6 +174,40 @@ def find_phones() -> dict[str, str]:
     return found
 
 
+class Stream:
+    """One run of the phone's screen stream, feeding phone.frame until it ends or is stopped."""
+
+    def __init__(self, phone: "Phone"):
+        self.phone, self.started, self.running, self.live = phone, time.time(), True, False
+        # Decoded by an ffmpeg process, not PyAV: importing PyAV next to OpenCV makes imshow hang forever.
+        w, h = (int(v) for v in phone.stream_size.split("x"))
+        self.grab = subprocess.Popen(["adb", "-s", phone.addr, "exec-out", "screenrecord", "--output-format=h264",
+                                      f"--size={phone.stream_size}", "--bit-rate=2000000", "-"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.decode = subprocess.Popen(["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+                                        "-probesize", "32", "-analyzeduration", "0", "-threads", "1",
+                                        "-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough",
+                                        "-vf", f"scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"],
+                                       stdin=self.grab.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.grab.stdout.close()
+        threading.Thread(target=self._read, args=(w, h), daemon=True).start()
+
+    def _read(self, w: int, h: int) -> None:
+        while self.running:
+            buf = self.decode.stdout.read(w * h * 3)
+            if len(buf) < w * h * 3 or not self.running:
+                break
+            self.phone.frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+            self.phone.status = "REC" if self.phone.recording else "live"
+            self.live = True
+        self.stop()
+
+    def stop(self) -> None:
+        self.running = False
+        self.grab.kill()
+        self.decode.kill()
+
+
 class Phone:
     """Streams the phone's screen (Open Camera's viewfinder) and presses its record button."""
 
@@ -196,29 +231,26 @@ class Phone:
         threading.Thread(target=self._stream, daemon=True).start()
 
     def _stream(self) -> None:
-        # Decoded by an ffmpeg process, not PyAV: importing PyAV next to OpenCV makes imshow hang forever.
-        w, h = (int(v) for v in self.stream_size.split("x"))
-        while self.alive:  # screenrecord stops itself after 3 minutes: restart it
-            grab = subprocess.Popen(["adb", "-s", self.addr, "exec-out", "screenrecord", "--output-format=h264",
-                                     f"--size={self.stream_size}", "--bit-rate=2000000", "-"],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            decode = subprocess.Popen(["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-flags", "low_delay",
-                                       "-probesize", "32", "-analyzeduration", "0", "-threads", "1",
-                                       "-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough",
-                                       "-vf", f"scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"],
-                                      stdin=grab.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            grab.stdout.close()
-            while self.alive:
-                buf = decode.stdout.read(w * h * 3)
-                if len(buf) < w * h * 3:
-                    break
-                self.frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
-                self.status = "REC" if self.recording else "live"
-            grab.kill()
-            decode.kill()
-            if self.alive:
-                self.status = "reconnecting"
+        """Android ends every screen stream after exactly 3 minutes. So the next one starts well before
+        that, and the old one is dropped only once the new one has a picture: the view never stops."""
+        old = None
+        while self.alive:
+            new = Stream(self)
+            while self.alive and new.running and not new.live:
+                time.sleep(0.05)
+            if new.live:
+                if old:
+                    old.stop()
+                old = new
+                while self.alive and new.running and time.time() - new.started < STREAM_S:
+                    time.sleep(0.1)
+            else:
+                new.stop()
                 time.sleep(0.5)
+            if not (old and old.running):
+                self.status = "reconnecting"
+        if old:
+            old.stop()
 
     def newest_file(self) -> str:
         return adb(self.addr, "shell", f"ls -t {PHONE_DIR} 2>/dev/null | head -1")
