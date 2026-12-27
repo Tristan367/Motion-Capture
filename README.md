@@ -61,3 +61,8 @@ Useful with `process.py`: `--span 16 68` (only those seconds), `--mode balanced`
 | Recording studio, syncing, camera timing, turning joints into bone rotations, all checks | this repo |
 
 `tests/synthetic_calibration.py` checks the calibration against a rendered room where the right answer is known.
+
+## License
+
+[MIT](LICENSE): use it, change it and sell what you make with it, as long as the copyright notice stays with the code.
+That covers the code in this repo. The libraries and pose models it downloads keep their own licenses.
