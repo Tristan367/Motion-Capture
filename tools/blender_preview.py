@@ -63,7 +63,7 @@ scene.world = bpy.data.worlds.new("w")
 scene.world.color = (0.05, 0.05, 0.06)
 
 cam_data = bpy.data.cameras.new("cam")
-cam_data.lens = 35
+cam_data.lens = 58
 cam = bpy.data.objects.new("cam", cam_data)
 scene.collection.objects.link(cam)
 scene.camera = cam
