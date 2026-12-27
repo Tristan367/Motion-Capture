@@ -49,7 +49,8 @@ PHONES = {"SERIAL_1": "s24", "SERIAL_2": "phone2"}
 FACING = {"s24": 1, "phone2": 1}  # Tristan: both phones film with the selfie camera
 OPEN_CAMERA = "net.sourceforge.opencamera/net.sourceforge.opencamera.MainActivity"
 PHONE_DIR = "/sdcard/DCIM/Mocap"
-TILE_W, TILE_H = 640, 360
+# The window: webcam across the top, the upright phones side by side under it.
+VIEW_W, ROW_H = 960, 540
 
 
 def v4l2_lock(device: str, exposure_100us: int, focus: int | None) -> None:
@@ -58,7 +59,10 @@ def v4l2_lock(device: str, exposure_100us: int, focus: int | None) -> None:
         "auto_exposure": 1,                 # 1 = manual
         "exposure_dynamic_framerate": 0,    # never drop below the set fps in dim light
         "exposure_time_absolute": exposure_100us,
+        # Left on automatic this webcam drifts, and turning that off returns it to this fixed value.
+        # Its factory 4600 is very yellow under the room's lights; 2800, the lowest, is the closest to neutral.
         "white_balance_automatic": 0,
+        "white_balance_temperature": 2800,
         "focus_automatic_continuous": 0,
     }
     if focus is not None:
@@ -92,7 +96,7 @@ class Webcam:
     def __init__(self, device: str, size: str, fps: int):
         self.name, self.device, self.size, self.fps = "webcam", device, size, fps
         self.mic = find_webcam_mic()
-        self.frame, self.proc, self.recording, self.rotation = None, None, None, 0
+        self.frame, self.proc, self.recording, self.rotation, self.front = None, None, None, 0, False
         self.status = "starting"
         self._start(None)
 
@@ -182,7 +186,10 @@ class Phone:
             "--ei", "android.intent.extras.CAMERA_FACING", str(int(front)),
             "--ez", "android.intent.extras.USE_FRONT_CAMERA", str(front).lower())
         w, h = (int(v) for v in adb(addr, "shell", "wm", "size").split()[-1].split("x"))
-        self.stream_size = f"{w}x{h}"  # full screen resolution, so the board check is honest
+        # At most 720 wide: the S24's full 1080x2340 swamps the Wi-Fi (12 fps and falling behind),
+        # 720 wide at 2 Mbps measured 56 fps, about half a second behind.
+        k = min(1, 720 / w)
+        self.stream_size = f"{int(w * k) // 2 * 2}x{int(h * k) // 2 * 2}"
         self.alive = True
         threading.Thread(target=self._stream, daemon=True).start()
 
@@ -191,20 +198,19 @@ class Phone:
         w, h = (int(v) for v in self.stream_size.split("x"))
         while self.alive:  # screenrecord stops itself after 3 minutes: restart it
             grab = subprocess.Popen(["adb", "-s", self.addr, "exec-out", "screenrecord", "--output-format=h264",
-                                     f"--size={self.stream_size}", "--bit-rate=8000000", "-"],
+                                     f"--size={self.stream_size}", "--bit-rate=2000000", "-"],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             decode = subprocess.Popen(["ffmpeg", "-v", "error", "-fflags", "nobuffer", "-flags", "low_delay",
-                                       "-use_wallclock_as_timestamps", "1", "-f", "h264", "-i", "pipe:0",
-                                       "-vf", f"fps=10,scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"],
+                                       "-probesize", "32", "-analyzeduration", "0", "-threads", "1",
+                                       "-f", "h264", "-i", "pipe:0", "-fps_mode", "passthrough",
+                                       "-vf", f"scale={w}:{h}", "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"],
                                       stdin=grab.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             grab.stdout.close()
             while self.alive:
                 buf = decode.stdout.read(w * h * 3)
                 if len(buf) < w * h * 3:
                     break
-                img = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
-                # A selfie preview is mirrored on the phone's screen, and a mirrored board cannot be read.
-                self.frame = img[:, ::-1].copy() if self.front else img
+                self.frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
                 self.status = "REC" if self.recording else "live"
             grab.kill()
             decode.kill()
@@ -266,25 +272,45 @@ class BoardCheck:
         return img, n
 
 
-def tile(cam, check: BoardCheck) -> np.ndarray:
-    out = np.zeros((TILE_H, TILE_W, 3), np.uint8)
-    if cam.frame is not None:
-        img = cam.frame.copy()
-        img, n = check.draw(img)
-        for _ in range(cam.rotation):  # keys 1-3 turn a tile to match how its camera is held
-            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
-        scale = min(TILE_W / img.shape[1], TILE_H / img.shape[0])
-        img = cv2.resize(img, (int(img.shape[1] * scale), int(img.shape[0] * scale)), interpolation=cv2.INTER_AREA)
-        y0, x0 = (TILE_H - img.shape[0]) // 2, (TILE_W - img.shape[1]) // 2
-        out[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
-        color = (0, 255, 0) if n >= check.total // 2 else (0, 200, 255) if n else (160, 160, 160)
-        cv2.putText(out, f"board {n}/{check.total}", (10, TILE_H - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
-    rec = cam.status == "REC"
-    cv2.putText(out, f"{cam.name}  {cam.status}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
-                (0, 0, 255) if rec else (255, 255, 255), 2)
-    if rec:
-        cv2.circle(out, (TILE_W - 24, 24), 10, (0, 0, 255), -1)
-    return out
+class Viewer:
+    """Checks one camera's newest frame for the board on its own thread, so a slow check
+    skips frames instead of holding up the window or the other cameras."""
+
+    def __init__(self, cam, square_mm: float, width: int):
+        self.cam, self.check, self.view, self.width = cam, BoardCheck(square_mm), None, width
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self) -> None:
+        last = None
+        while True:
+            frame = self.cam.frame
+            if frame is None or frame is last:
+                time.sleep(0.005)
+                continue
+            last = frame
+            # A selfie preview is mirrored on the phone's screen, and a mirrored board cannot be read.
+            img, n = self.check.draw(cv2.flip(frame, 1) if self.cam.front else frame.copy())
+            for _ in range(self.cam.rotation):  # keys 1-3 turn a tile to match how its camera is held
+                img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+            scale = min(self.width / img.shape[1], ROW_H / img.shape[0])
+            self.view = cv2.resize(img, (int(img.shape[1] * scale), int(img.shape[0] * scale)),
+                                   interpolation=cv2.INTER_AREA), n
+
+    def tile(self) -> np.ndarray:
+        cam, total = self.cam, self.check.total
+        out = np.zeros((ROW_H, self.width, 3), np.uint8)
+        if self.view is not None:
+            img, n = self.view
+            y0, x0 = (ROW_H - img.shape[0]) // 2, (self.width - img.shape[1]) // 2
+            out[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
+            color = (0, 255, 0) if n >= total // 2 else (0, 200, 255) if n else (160, 160, 160)
+            cv2.putText(out, f"board {n}/{total}", (10, ROW_H - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        rec = cam.status == "REC"
+        cv2.putText(out, f"{cam.name}  {cam.status}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                    (0, 0, 255) if rec else (255, 255, 255), 2)
+        if rec:
+            cv2.circle(out, (self.width - 24, 24), 10, (0, 0, 255), -1)
+        return out
 
 
 def main() -> int:
@@ -311,19 +337,20 @@ def main() -> int:
             cams.append(Phone(name, phones[name]))
         else:
             print(f"  {name}: not found. Is Wireless debugging on, and the phone on this Wi-Fi?")
-    check, beep = BoardCheck(args.square), make_beep()
+    beep = make_beep()
+    rows = [[c for c in cams if isinstance(c, Webcam)], [c for c in cams if isinstance(c, Phone)]]
+    rows = [[Viewer(c, args.square, VIEW_W // len(row)) for c in row] for row in rows if row]
+    # A resizable window without OpenCV's toolbar: a fixed-size one is floated over the others by the tiling desktop.
+    cv2.namedWindow("Mocap studio", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO | cv2.WINDOW_GUI_NORMAL)
+    cv2.resizeWindow("Mocap studio", VIEW_W, ROW_H * len(rows))
     log = args.inbox / "log.jsonl"
     current = None  # (kind, start, webcam path)
     try:
         while True:
-            tiles = [tile(c, check) for c in cams]
-            while len(tiles) % 2:
-                tiles.append(np.zeros_like(tiles[0]))
-            rows = [np.hstack(tiles[i:i + 2]) for i in range(0, len(tiles), 2)]
-            grid = np.vstack(rows)
+            grid = np.vstack([np.hstack([v.tile() for v in row]) for row in rows])
             hint = (f"RECORDING {current[0]}: space/k = stop" if current
                     else "space = take    k = calibration    1-3 = rotate    q = quit")
-            cv2.putText(grid, hint, (10, grid.shape[0] - 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            cv2.putText(grid, hint, (10, ROW_H - 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
             cv2.imshow("Mocap studio", grid)
             key = cv2.waitKey(30) & 0xFF
             if key == ord("q"):
