@@ -1,29 +1,55 @@
-"""Record a take from every live camera at once: Enter starts, Enter stops.
+"""Capture studio: live view of every camera, board check, one key records on all of them.
 
-  webcam  USB camera on this PC, via ffmpeg (video4linux2 + its own mic)
-  phone   Android phone camera streamed over Wi-Fi via scrcpy (no cable)
+    .venv/bin/python tools/record.py
 
-Files land in inbox/<camera>/ with the same start stamp, so tools/ingest.py
-pairs them and fine-syncs on the clap (Wi-Fi adds a variable delay, so the
-clap is still needed; you just never copy files by hand).
+  webcam  USB camera on this PC: recorded here by ffmpeg (untouched MJPEG + its mic)
+  phones  Open Camera on each phone, recording at full quality on the phone; this
+          PC shows the phone's screen live and presses record over Wi-Fi (adb
+          wireless debugging). Their files arrive in inbox/<phone>/ by Syncthing.
 
-Phone over Wi-Fi, once: Settings > Developer options > Wireless debugging >
-"Pair device with pairing code", then on the PC:
-    adb pair <ip>:<pair-port> <code>      (pairing port and code from that screen)
-    adb connect <ip>:<port>               (port shown on the Wireless debugging screen)
-Then:  .venv/bin/python tools/record.py --phone <ip>:<port>
+Keys (in the window):
+  space   start / stop a take
+  k       start / stop a calibration recording (walk the board around)
+  1 2 3   turn that camera's picture a quarter turn
+  q       quit
+
+Each recording starts with a sharp beep from the PC speakers, which every
+camera's mic hears: tools/ingest.py syncs the cameras on it (a clap works too).
+Every start and stop is written to inbox/log.jsonl.
+
+The green dots are ChArUco corners found in the LIVE PREVIEW, which is lower
+resolution than the recording: if the preview finds the board, the video will.
+
+Phones, once each: Developer options > Wireless debugging > Pair device with
+pairing code, then  adb pair <ip>:<pairing port> <code>.  After that this tool
+finds and connects them by itself (adb mdns), whatever port they are on today.
 """
 
-import argparse
-import shutil
-import signal
+import json
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
+import av
+import cv2
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+from make_board import build  # noqa: E402  the one board definition
+
+# adb serial number -> camera name (the inbox/<name> folder Syncthing fills)
+PHONES = {"SERIAL_1": "s24", "SERIAL_2": "phone2"}
+# Which of the phone's cameras faces the room as it is placed: 0 = back (main), 1 = front (selfie).
+FACING = {"s24": 0, "phone2": 1}
+OPEN_CAMERA = "net.sourceforge.opencamera/net.sourceforge.opencamera.MainActivity"
+PHONE_DIR = "/sdcard/DCIM/Mocap"
+TILE_W, TILE_H = 640, 360
 
 
 def v4l2_lock(device: str, exposure_100us: int, focus: int | None) -> None:
@@ -59,96 +85,268 @@ def find_webcam_mic() -> str | None:
     return None
 
 
-def webcam_cmd(device: str, size: str, fps: int, stamp: str, dest: Path) -> list[str]:
-    mic = find_webcam_mic()
-    cmd = ["ffmpeg", "-v", "error", "-y", "-thread_queue_size", "512",
-           "-f", "v4l2", "-input_format", "mjpeg", "-video_size", size, "-framerate", str(fps), "-i", device]
-    if mic:
-        cmd += ["-thread_queue_size", "512", "-f", "pulse", "-i", mic]
-    else:
-        print("  webcam: no webcam mic found; this camera will have no clap audio")
-    # Copy the camera's JPEG frames untouched (no re-encode, no CPU load, no quality loss).
-    cmd += ["-c:v", "copy", "-c:a", "aac", "-metadata", f"creation_time={stamp}", str(dest)]
-    return cmd
+class Webcam:
+    """One ffmpeg process owns the device: it always feeds a small preview, and while
+    recording it also copies the camera's JPEG frames and mic audio into a file."""
+
+    def __init__(self, device: str, size: str, fps: int):
+        self.name, self.device, self.size, self.fps = "webcam", device, size, fps
+        self.mic = find_webcam_mic()
+        self.frame, self.proc, self.recording, self.rotation = None, None, None, 0
+        self.status = "starting"
+        self._start(None)
+
+    def _start(self, dest: Path | None) -> None:
+        if self.proc:
+            self.proc.terminate()  # SIGTERM: ffmpeg closes the file cleanly
+            self.proc.wait(timeout=10)
+        cmd = ["ffmpeg", "-v", "error", "-y", "-f", "v4l2", "-input_format", "mjpeg",
+               "-video_size", self.size, "-framerate", str(self.fps), "-i", self.device]
+        if dest and self.mic:
+            cmd += ["-f", "pulse", "-i", self.mic]
+        if dest:
+            stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            cmd += ["-map", "0:v", *(["-map", "1:a", "-c:a", "aac"] if self.mic else []), "-c:v", "copy",
+                    "-metadata", f"creation_time={stamp}", str(dest)]
+        # Preview at full resolution (10 fps), so the board check sees what the recording sees.
+        cmd += ["-map", "0:v", "-vf", "fps=10", "-pix_fmt", "bgr24",
+                "-f", "rawvideo", "pipe:1"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        self.recording = dest
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc) -> None:
+        w, h = (int(v) for v in self.size.split("x"))
+        while True:
+            buf = proc.stdout.read(w * h * 3)
+            if len(buf) < w * h * 3:
+                if proc is self.proc:
+                    self.status = "webcam stopped (unplugged?)"
+                return
+            self.frame = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+            self.status = "REC" if self.recording else "live"
+
+    def start_recording(self, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        self._start(dest)
+
+    def stop_recording(self) -> str:
+        dest = self.recording
+        self._start(None)
+        ok = dest and dest.exists() and dest.stat().st_size > 0
+        return str(dest) if ok else "NOTHING RECORDED"
+
+    def close(self) -> None:
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
 
 
-def phone_cmd(serial: str, size: str, fps: int, dest: Path) -> list[str]:
-    return ["scrcpy", f"--serial={serial}", "--video-source=camera", "--camera-facing=back",
-            f"--camera-size={size}", f"--camera-fps={fps}", "--audio-source=mic",
-            "--video-bit-rate=24M", "--no-window", "--no-control", f"--record={dest}"]
+def adb(addr: str, *args: str, timeout: float = 10) -> str:
+    return subprocess.run(["adb", "-s", addr, *args], capture_output=True, text=True, timeout=timeout).stdout.strip()
 
 
-def stop(proc: subprocess.Popen, name: str) -> None:
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGINT)  # both tools finish the file cleanly on Ctrl+C
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+def find_phones() -> dict[str, str]:
+    """camera name -> adb address, connecting to every known phone advertising wireless debugging."""
+    found = {}
+    out = subprocess.run(["adb", "mdns", "services"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == "_adb-tls-connect._tcp":
+            serial = parts[0].split("-")[1] if parts[0].startswith("adb-") else ""
+            if serial in PHONES:
+                subprocess.run(["adb", "connect", parts[2]], capture_output=True, timeout=10)
+                found[PHONES[serial]] = parts[2]
+    # Phones already connected (mDNS can be slow to answer) count too.
+    for line in subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout.splitlines()[1:]:
+        if line.endswith("\tdevice") and ":" in line:
+            addr = line.split("\t")[0]
+            name = PHONES.get(adb(addr, "shell", "getprop", "ro.serialno"))
+            if name and name not in found:
+                found[name] = addr
+    return found
+
+
+class Phone:
+    """Streams the phone's screen (Open Camera's viewfinder) and presses its record button."""
+
+    def __init__(self, name: str, addr: str):
+        self.name, self.addr = name, addr
+        self.frame, self.recording, self.status, self.rotation = None, False, "connecting", 0
+        adb(addr, "shell", "svc", "power", "stayon", "true")  # screen must stay on for the preview and recording
+        adb(addr, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
+        # The video-camera intent opens Open Camera straight into video mode.
+        # (and on the camera named in FACING: without it, a relaunch can switch cameras).
+        front = FACING.get(name, 0) == 1
+        adb(addr, "shell", "am", "start", "-a", "android.media.action.VIDEO_CAMERA", "-n", OPEN_CAMERA,
+            "--ei", "android.intent.extras.CAMERA_FACING", str(int(front)),
+            "--ez", "android.intent.extras.USE_FRONT_CAMERA", str(front).lower())
+        w, h = (int(v) for v in adb(addr, "shell", "wm", "size").split()[-1].split("x"))
+        self.stream_size = f"{w}x{h}"  # full screen resolution, so the board check is honest
+        self.alive = True
+        threading.Thread(target=self._stream, daemon=True).start()
+
+    def _stream(self) -> None:
+        while self.alive:  # screenrecord stops itself after 3 minutes: restart it
+            proc = subprocess.Popen(["adb", "-s", self.addr, "exec-out", "screenrecord", "--output-format=h264",
+                                     f"--size={self.stream_size}", "--bit-rate=8000000", "-"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                with av.open(proc.stdout, format="h264") as container:
+                    for frame in container.decode(video=0):
+                        self.frame = frame.to_ndarray(format="bgr24")
+                        self.status = "REC" if self.recording else "live"
+                        if not self.alive:
+                            break
+            except Exception as e:  # noqa: BLE001  a dropped stream is shown, then retried
+                self.status = f"stream lost: {e}"
             proc.kill()
-            print(f"  {name}: had to kill it; file may be cut short")
+            time.sleep(1)
+
+    def newest_file(self) -> str:
+        return adb(self.addr, "shell", f"ls -t {PHONE_DIR} 2>/dev/null | head -1")
+
+    def press_record(self) -> None:
+        # Open Camera's camera-button key starts and stops video (the volume key only starts it).
+        adb(self.addr, "shell", "input", "keyevent", "KEYCODE_CAMERA")
+
+    def start_recording(self) -> None:
+        self.before = self.newest_file()
+        self.press_record()
+        self.recording = True
+
+    def stop_recording(self) -> str:
+        self.press_record()
+        self.recording = False
+        time.sleep(1.5)  # let Open Camera finish writing the file
+        newest = self.newest_file()
+        if not newest or newest == self.before:
+            return "NO NEW FILE on the phone: is Open Camera in video mode?"
+        return f"{PHONE_DIR}/{newest} (arrives in inbox/{self.name}/ via Syncthing)"
+
+    def close(self) -> None:
+        self.alive = False
+        adb(self.addr, "shell", "svc", "power", "stayon", "false")
+
+
+def make_beep() -> Path:
+    """A 40 ms burst of loud noise with a sharp start: a clap every mic hears identically."""
+    rate = 48000
+    t = np.arange(int(rate * 0.04))
+    x = np.random.default_rng(0).uniform(-1, 1, t.size) * np.exp(-t / (rate * 0.008))
+    path = Path(tempfile.gettempdir()) / "mocap_beep.wav"
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes((x * 32000).astype("<i2").tobytes())
+    return path
+
+
+class BoardCheck:
+    def __init__(self, square_mm: float):
+        self.detector = cv2.aruco.CharucoDetector(build(square_mm))
+        self.total = (len(build(square_mm).getChessboardCorners()))
+
+    def draw(self, img: np.ndarray) -> tuple[np.ndarray, int]:
+        corners, ids, _, _ = self.detector.detectBoard(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+        n = 0 if ids is None else len(ids)
+        if n:
+            for x, y in corners.reshape(-1, 2):
+                cv2.circle(img, (int(x), int(y)), max(3, img.shape[1] // 200), (0, 255, 0), -1)
+        return img, n
+
+
+def tile(cam, check: BoardCheck) -> np.ndarray:
+    out = np.zeros((TILE_H, TILE_W, 3), np.uint8)
+    if cam.frame is not None:
+        img = cam.frame.copy()
+        img, n = check.draw(img)
+        for _ in range(cam.rotation):  # keys 1-3 turn a tile to match how its camera is held
+            img = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+        scale = min(TILE_W / img.shape[1], TILE_H / img.shape[0])
+        img = cv2.resize(img, (int(img.shape[1] * scale), int(img.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+        y0, x0 = (TILE_H - img.shape[0]) // 2, (TILE_W - img.shape[1]) // 2
+        out[y0:y0 + img.shape[0], x0:x0 + img.shape[1]] = img
+        color = (0, 255, 0) if n >= check.total // 2 else (0, 200, 255) if n else (160, 160, 160)
+        cv2.putText(out, f"board {n}/{check.total}", (10, TILE_H - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+    rec = cam.status == "REC"
+    cv2.putText(out, f"{cam.name}  {cam.status}", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (0, 0, 255) if rec else (255, 255, 255), 2)
+    if rec:
+        cv2.circle(out, (TILE_W - 24, 24), 10, (0, 0, 255), -1)
+    return out
 
 
 def main() -> int:
+    import argparse
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--webcam", default="/dev/video0", help="video device, or 'none'")
-    ap.add_argument("--phone", default=None, help="adb serial of the phone over Wi-Fi, e.g. <phone ip>:<port>")
     ap.add_argument("--size", default="1920x1080")
     ap.add_argument("--fps", type=int, default=30, help="the webcam's maximum at 1080p is 30")
-    ap.add_argument("--exposure", type=int, default=20, help="webcam shutter in 100 us units: 20 = 1/500 s (bright room), 40 = 1/250 s")
+    ap.add_argument("--exposure", type=int, default=20, help="webcam shutter in 100 us units: 20 = 1/500 s")
     ap.add_argument("--focus", type=int, default=None, help="webcam manual focus (1-1023); default keeps the current value")
+    ap.add_argument("--square", type=float, default=111, help="board square size in mm (for the live check)")
     ap.add_argument("--inbox", type=Path, default=ROOT / "inbox")
-    ap.add_argument("--seconds", type=float, default=None, help="stop by itself after this long (for tests)")
     args = ap.parse_args()
 
-    if args.phone and not shutil.which("scrcpy"):
-        print("scrcpy not installed: sudo pacman -S android-tools scrcpy")
-        return 1
+    cams = []
     if args.webcam != "none":
         v4l2_lock(args.webcam, args.exposure, args.focus)
+        cams.append(Webcam(args.webcam, args.size, args.fps))
+    phones = find_phones()
+    for name in PHONES.values():
+        if name in phones:
+            cams.append(Phone(name, phones[name]))
+        else:
+            print(f"  {name}: not found. Is Wireless debugging on, and the phone on this Wi-Fi?")
+    check, beep = BoardCheck(args.square), make_beep()
+    log = args.inbox / "log.jsonl"
+    current = None  # (kind, start, webcam path)
     try:
-        return run(args)
+        while True:
+            tiles = [tile(c, check) for c in cams]
+            while len(tiles) % 2:
+                tiles.append(np.zeros_like(tiles[0]))
+            rows = [np.hstack(tiles[i:i + 2]) for i in range(0, len(tiles), 2)]
+            grid = np.vstack(rows)
+            hint = (f"RECORDING {current[0]}: space/k = stop" if current
+                    else "space = take    k = calibration    1-3 = rotate    q = quit")
+            cv2.putText(grid, hint, (10, grid.shape[0] - 50), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 0), 2)
+            cv2.imshow("Mocap studio", grid)
+            key = cv2.waitKey(30) & 0xFF
+            if key == ord("q"):
+                break
+            if ord("1") <= key < ord("1") + len(cams):
+                cams[key - ord("1")].rotation = (cams[key - ord("1")].rotation + 1) % 4
+            if key in (ord(" "), ord("k")) and not current:
+                kind = "take" if key == ord(" ") else "calibration"
+                now = datetime.now(timezone.utc)
+                tag = now.strftime("%Y%m%d_%H%M%S")
+                dest = args.inbox / "webcam" / f"{'take' if kind == 'take' else 'calib'}_{tag}.mkv"
+                for c in cams:
+                    c.start_recording(dest) if isinstance(c, Webcam) else c.start_recording()
+                current = (kind, now, dest)
+                print(f"\nRECORDING {kind} {tag}")
+                threading.Timer(1.5, lambda: subprocess.run(["paplay", str(beep)])).start()
+            elif key in (ord(" "), ord("k")) and current:
+                files = {c.name: c.stop_recording() for c in cams}
+                for name, f in files.items():
+                    print(f"  {name}: {f}")
+                with log.open("a") as fh:
+                    fh.write(json.dumps({"kind": current[0], "start": current[1].isoformat(),
+                                         "stop": datetime.now(timezone.utc).isoformat(), "files": files}) + "\n")
+                current = None
     finally:
+        if current:
+            for c in cams:
+                c.stop_recording()
+        for c in cams:
+            c.close()
         if args.webcam != "none":
             v4l2_restore(args.webcam)
-
-
-def run(args) -> int:
-    take = 0
-    while True:
-        if args.seconds is None:
-            try:
-                if input("\nEnter = start a take, q + Enter = quit: ").strip().lower() == "q":
-                    return 0
-            except EOFError:
-                return 0
-        now = datetime.now(timezone.utc)
-        stamp, tag = now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), now.strftime("%Y%m%d_%H%M%S")
-        procs = []
-        if args.webcam != "none":
-            dest = args.inbox / "webcam" / f"take_{tag}.mkv"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            procs.append(("webcam", dest, subprocess.Popen(webcam_cmd(args.webcam, args.size, args.fps, stamp, dest),
-                                                           stdin=subprocess.DEVNULL)))
-        if args.phone:
-            dest = args.inbox / "phone" / f"take_{tag}.mkv"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            procs.append(("phone", dest, subprocess.Popen(phone_cmd(args.phone, args.size, args.fps, dest),
-                                                          stdin=subprocess.DEVNULL)))
-        if not procs:
-            print("no cameras chosen")
-            return 1
-        print(f"RECORDING take {tag}: clap once overhead, T-pose, then act.")
-        if args.seconds is None:
-            input("Enter = stop ")
-        else:
-            time.sleep(args.seconds)
-        for name, dest, proc in procs:
-            stop(proc, name)
-            ok = dest.exists() and dest.stat().st_size > 0
-            print(f"  {name}: {dest if ok else 'NOTHING RECORDED'}")
-        take += 1
-        if args.seconds is not None:
-            return 0
+        cv2.destroyAllWindows()
+    return 0
 
 
 if __name__ == "__main__":

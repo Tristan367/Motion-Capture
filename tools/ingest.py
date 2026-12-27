@@ -54,7 +54,7 @@ def read_clip(camera: str, path: Path) -> Clip:
     duration = float(info["format"]["duration"])
     num, den = video.get("avg_frame_rate", "0/1").split("/")
     fps = float(num) / float(den) if float(den) else 0.0
-    named = re.search(r"take_(\d{8}_\d{6})", path.name)
+    named = re.search(r"(?:take|calib)_(\d{8}_\d{6})", path.name)
     if named:  # tools/record.py names files by their shared UTC start time: exact
         return Clip(camera, path, datetime.strptime(named.group(1), "%Y%m%d_%H%M%S"), duration, fps)
     # A phone's creation_time is when recording started on some apps and when it
